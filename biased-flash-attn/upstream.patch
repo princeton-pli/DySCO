@@ -1,0 +1,197 @@
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -360,7 +360,23 @@
+         int window_size_right,
+         const float softcap,
+         const bool return_softmax,
+-        std::optional<at::Generator> gen_) {
++        std::optional<at::Generator> gen_,
++        const at::Tensor &key_bias,
++        const int num_splits) {
++
++    TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "Q/K/V must be rank four");
++    TORCH_CHECK(q.size(1) == 1, "biased-flash-attn currently supports single-token decoding only");
++    TORCH_CHECK(q.size(2) > 0 && k.size(2) > 0 && q.size(3) > 0 && k.size(1) > 0, "Q/K/V dimensions must be positive");
++    TORCH_CHECK(k.device() == q.device() && v.device() == q.device(), "Q/K/V must share a device");
++    TORCH_CHECK(p_dropout == 0.f && softcap == 0.f && !alibi_slopes_.has_value()
++                && window_size_left == -1 && window_size_right == -1 && !return_softmax,
++                "biased-flash-attn supports inference without dropout, softcap, ALiBi or local windows");
++    TORCH_CHECK(std::isfinite(softmax_scale) && softmax_scale > 0.f, "softmax_scale must be finite and positive");
++    TORCH_CHECK(num_splits >= 0 && num_splits <= 128, "num_splits must be between 0 (auto) and 128");
++    TORCH_CHECK(key_bias.device() == q.device() && key_bias.dtype() == torch::kFloat32,
++                "key_bias must be FP32 on the Q/K/V device");
++    CHECK_SHAPE(key_bias, q.size(0), k.size(1));
++    TORCH_CHECK(key_bias.stride(-1) == 1, "key_bias must have contiguous key positions");
+ 
+     // Otherwise the kernel will be launched from cuda:0 device
+     at::cuda::CUDAGuard device_guard{q.device()};
+@@ -469,11 +485,14 @@
+                      softcap
+                      );
+ 
++    params.key_bias_ptr = key_bias.data_ptr<float>();
++    params.key_bias_batch_stride = key_bias.stride(0);
++
+     // Keep references to these tensors to extend their lifetime
+     at::Tensor softmax_lse_accum, out_accum;
+     std::tie(softmax_lse_accum, out_accum) = set_params_splitkv(
+         params, batch_size, num_heads, head_size, seqlen_k, seqlen_q,
+-        head_size_rounded, p_dropout, /*num_splits*/ 0, get_num_sm(get_current_device()), opts);
++        head_size_rounded, p_dropout, /*num_splits*/ num_splits, get_num_sm(get_current_device()), opts);
+ 
+     // number of times random will be generated per thread, to offset philox counter in thc random
+     // state
+@@ -755,6 +774,7 @@
+ }
+ 
+ void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream) {
++    #ifndef FLASHATTENTION_DISABLE_BACKWARD
+     FP16_SWITCH(!params.is_bf16, [&] {
+         HEADDIM_SWITCH(params.d, [&] {
+             BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+@@ -762,6 +782,7 @@
+             });
+         });
+     });
++    #endif
+ }
+ 
+ std::vector<at::Tensor>
+@@ -1476,10 +1497,6 @@
+ } // namespace FLASH_NAMESPACE
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+-    m.doc() = "FlashAttention";
+-    m.def("fwd", &FLASH_NAMESPACE::mha_fwd, "Forward pass");
+-    m.def("varlen_fwd", &FLASH_NAMESPACE::mha_varlen_fwd, "Forward pass (variable length)");
+-    m.def("bwd", &FLASH_NAMESPACE::mha_bwd, "Backward pass");
+-    m.def("varlen_bwd", &FLASH_NAMESPACE::mha_varlen_bwd, "Backward pass (variable length)");
+-    m.def("fwd_kvcache", &FLASH_NAMESPACE::mha_fwd_kvcache, "Forward pass, with KV-cache");
++    m.doc() = "Biased FlashAttention: single-token inference with per-key logit bias";
++    m.def("fwd", &FLASH_NAMESPACE::mha_fwd, "Biased forward pass");
+ }
+--- a/csrc/flash_attn/src/flash.h
++++ b/csrc/flash_attn/src/flash.h
+@@ -69,6 +69,10 @@
+     // The scaling factors for the kernel.
+     float scale_softmax;
+     float scale_softmax_log2;
++
++    // DySCO: natural-log bias [batch, key position], broadcast across heads.
++    const float * __restrict__ key_bias_ptr;
++    index_t key_bias_batch_stride;
+ 
+     // array of length b+1 holding starting offset of each sequence.
+     int * __restrict__ cu_seqlens_q;
+--- a/csrc/flash_attn/src/flash_fwd_kernel.h
++++ b/csrc/flash_attn/src/flash_fwd_kernel.h
+@@ -324,6 +324,7 @@
+         if constexpr (Is_softcap){
+             FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+         }
++        FLASH_NAMESPACE::apply_key_bias(acc_s, params, bidb, n_block * kBlockN, binfo.actual_seqlen_k);
+ 
+         mask.template apply_mask<Is_causal, Is_even_MN>(
+             acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+@@ -338,10 +339,10 @@
+             cute::cp_async_fence();
+         }
+ 
+-        // TODO: when we have key_padding_mask we'll need to Check_inf
++        // DySCO bias may mask a complete tile, including in the unmasked loop.
+         masking_step == 0
+-            ? softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2)
+-            : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2);
++            ? softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/true>(acc_s, acc_o, params.scale_softmax_log2)
++            : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o, params.scale_softmax_log2);
+ 
+         // Convert acc_s from fp32 to fp16/bf16
+         Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+@@ -390,6 +391,7 @@
+         if constexpr (Is_softcap){
+             FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+         }
++        FLASH_NAMESPACE::apply_key_bias(acc_s, params, bidb, n_block * kBlockN, binfo.actual_seqlen_k);
+ 
+         FLASH_NAMESPACE::cp_async_wait<0>();
+         __syncthreads();
+@@ -404,7 +406,7 @@
+             acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+         );
+ 
+-        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(acc_s, acc_o, params.scale_softmax_log2);
++        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o, params.scale_softmax_log2);
+ 
+         Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+         int block_row_idx = m_block * (kBlockM / 16) + tidx / 32;
+@@ -884,6 +886,7 @@
+         if constexpr (Is_softcap){
+             FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+         }
++        FLASH_NAMESPACE::apply_key_bias(acc_s, params, bidb, n_block * kBlockN, binfo.actual_seqlen_k);
+ 
+ 
+         mask.template apply_mask<Is_causal, Is_even_MN>(
+@@ -914,8 +917,8 @@
+ 
+         // We have key_padding_mask so we'll need to Check_inf
+         masking_step == 0
+-            ? softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(acc_s, acc_o, params.scale_softmax_log2)
+-            : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(acc_s, acc_o, params.scale_softmax_log2);
++            ? softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/true>(acc_s, acc_o, params.scale_softmax_log2)
++            : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o, params.scale_softmax_log2);
+         // if (cute::thread0()) { print(scores_max); print(scores_sum); print(scores); }
+ 
+         // Convert acc_s from fp32 to fp16/bf16
+@@ -959,6 +962,7 @@
+         if constexpr (Is_softcap){
+             FLASH_NAMESPACE::apply_softcap(acc_s, params.softcap);
+         }
++        FLASH_NAMESPACE::apply_key_bias(acc_s, params, bidb, n_block * kBlockN, binfo.actual_seqlen_k);
+ 
+         FLASH_NAMESPACE::cp_async_wait<0>();
+         __syncthreads();
+@@ -982,7 +986,7 @@
+         mask.template apply_mask</*Causal_mask=*/false>(
+             acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
+         );
+-        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(acc_s, acc_o, params.scale_softmax_log2);
++        softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(acc_s, acc_o, params.scale_softmax_log2);
+ 
+         Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
+         // Reshape rP from (MMA=4, MMA_M, MMA_N) to ((4, 2), MMA_M, MMA_N / 2)
+--- a/csrc/flash_attn/src/mask.h
++++ b/csrc/flash_attn/src/mask.h
+@@ -10,6 +10,32 @@
+ namespace FLASH_NAMESPACE {
+ 
+ using namespace cute;
++
++// acc_s contains unscaled QK scores. The streaming softmax later multiplies
++// by scale_softmax * log2(e), so add b / scale_softmax here to realize
++// exp(QK * scale_softmax + b). Each lane loads its key columns once and
++// broadcasts the bias across the query rows held in its registers.
++template <typename Engine, typename Layout, typename Params>
++__forceinline__ __device__ void apply_key_bias(
++    Tensor<Engine, Layout> &scores, const Params &params,
++    const int batch, const int block_col, const int seqlen_k) {
++    if (params.key_bias_ptr == nullptr) { return; }
++    Tensor tensor = make_tensor(scores.data(), FLASH_NAMESPACE::convert_layout_acc_rowcol(scores.layout()));
++    const float *bias = params.key_bias_ptr + batch * params.key_bias_batch_stride;
++    const int col_offset = block_col + (threadIdx.x % 4) * 2;
++    #pragma unroll
++    for (int nj = 0; nj < size<1, 1>(tensor); ++nj) {
++        #pragma unroll
++        for (int j = 0; j < size<1, 0>(tensor); ++j) {
++            const int col = col_offset + nj * 8 + j;
++            const float value = col < seqlen_k ? bias[col] / params.scale_softmax : -INFINITY;
++            #pragma unroll
++            for (int mi = 0; mi < size<0>(tensor); ++mi) {
++                tensor(mi, make_coord(j, nj)) += value;
++            }
++        }
++    }
++}
+ 
+ template <typename Engine, typename Layout>
+ __forceinline__ __device__ void apply_mask(Tensor<Engine, Layout> &tensor, const int max_seqlen_k,
