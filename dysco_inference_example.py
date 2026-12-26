@@ -1,5 +1,6 @@
 """Minimal example: run DySCO with Qwen3-8B on one path_walking_16k example."""
 
+import ast
 import json
 import yaml
 import torch
@@ -41,7 +42,7 @@ with open(DYSCO_CFG_PATH) as f:
 # parse selected_heads string -> list of tuples
 selected_heads = cfg["selected_heads"]
 if isinstance(selected_heads, str):
-    selected_heads = eval(selected_heads)
+    selected_heads = ast.literal_eval(selected_heads)
 
 # resolve 'auto' intervention warmup: number of generation-prompt tokens
 intervention_warmup = cfg.get("intervention_warmup", "auto")

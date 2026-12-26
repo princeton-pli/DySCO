@@ -37,26 +37,8 @@ def _eval_mrcr(response, example) -> float:
 
 
 def load_mrcr_data(dataset_name: str, path: str = "data_eval/mrcr"):
-    assert dataset_name in [
-        "mrcr_2needle_8k",
-        "mrcr_2needle_16k",
-        "mrcr_2needle_32k",
-        "mrcr_2needle_64k",
-        "mrcr_2needle_128k",
-        "mrcr_2needle_256k",
-        "mrcr_4needle_8k",
-        "mrcr_4needle_16k",
-        "mrcr_4needle_32k",
-        "mrcr_4needle_64k",
-        "mrcr_4needle_128k",
-        "mrcr_4needle_256k",
-        "mrcr_8needle_8k",
-        "mrcr_8needle_16k",
-        "mrcr_8needle_32k",
-        "mrcr_8needle_64k",
-        "mrcr_8needle_128k",
-        "mrcr_8needle_256k"
-    ]
+    if dataset_name not in ("mrcr_2needle_128k", "mrcr_4needle_128k", "mrcr_8needle_128k"):
+        raise ValueError(f"Unknown MRCR 128K dataset: {dataset_name}")
 
     first_split = dataset_name.split("_")
     needle_num = first_split[1]  # e.g., "2needle"

@@ -3,6 +3,9 @@ import json
 import re
 
 
+_DATASETS_128K = ("longbenchv2_128k", "longbenchv2_cot_128k", "longbenchv2_original_cot_128k")
+
+
 ##### ADAPTED from original Longbenchv2 #####
 _PROMPT_TEMPLATE_DIRECT = """
 Please read the following text and answer the question below.
@@ -66,74 +69,6 @@ The correct answer is (insert choice here).
 
 
 
-def _clean_data():
-    """
-    Clean the original longbenchv2 data to fit into different context sizes.
-    """
-
-    orig_data = "data_eval/lbv2/data.json"
-    with open(orig_data, "r") as f:
-        data = json.load(f)
-    print(len(data))
-
-    from transformers import AutoTokenizer
-    from tqdm import tqdm
-
-    tokenizer = AutoTokenizer.from_pretrained("models/Llama-2-7b-chat-hf")
-    len_input = []
-    kept_data = []
-    _max_threshold = (1024 * 64) - 256 # 256 as buffer
-
-    for d in tqdm(data):
-        context = d["context"]
-        input_prompt = _PROMPT_TEMPLATE.replace('$DOC$', context.strip()).replace('$Q$', d['question'].strip()).replace('$C_A$', d['choice_A'].strip()).replace('$C_B$', d['choice_B'].strip()).replace('$C_C$', d['choice_C'].strip()).replace('$C_D$', d['choice_D'].strip())
-        num_tokens = len(tokenizer(input_prompt)["input_ids"])
-
-        if num_tokens < _max_threshold:
-            kept_data.append(d)
-        len_input.append(num_tokens)
-
-    print(max(len_input))
-    print(len(kept_data))
-    with open(f"data_eval/lbv2/data_{64}k.json", "w") as f:
-        json.dump(kept_data, f)
-
-
-def _clean_data_qr():
-    """
-    Clean the original longbenchv2 data to fit into different context sizes.
-    """
-
-    orig_data = "data_eval/lbv2_qr/data.json"
-    with open(orig_data, "r") as f:
-        data = json.load(f)
-    print(len(data))
-
-    from transformers import AutoTokenizer
-    from tqdm import tqdm
-
-    tokenizer = AutoTokenizer.from_pretrained("models/Llama-2-7b-chat-hf")
-    len_input = []
-    kept_data = []
-    _min_threshold = (1024 * 128) - 256 # 256 as buffer
-    _max_threshold = (1024 * 256) - 256 # 256 as buffer
-
-    for d in tqdm(data):
-        context = d["context"]
-        input_prompt = _PROMPT_TEMPLATE_DIRECT.replace('$DOC$', context.strip()).replace('$Q$', d['question'].strip()).replace('$C_A$', d['choice_A'].strip()).replace('$C_B$', d['choice_B'].strip()).replace('$C_C$', d['choice_C'].strip()).replace('$C_D$', d['choice_D'].strip())
-        num_tokens = len(tokenizer(input_prompt)["input_ids"])
-
-        if _min_threshold <= num_tokens < _max_threshold:
-            kept_data.append(d)
-        len_input.append(num_tokens)
-
-    print(max(len_input))
-    print(len(kept_data))
-    with open(f"data_eval/lbv2_qr/data_{256}k.json", "w") as f:
-        json.dump(kept_data, f)
-
-
-
 def _extract_answer(response):
     response = response.replace('*', '')
     match = re.search(r'The correct answer is \(([A-D])\)', response)
@@ -172,14 +107,10 @@ def _eval_longbenchv2(prediction: str, example: dict):
         }
     )
 
-def load_longbenchv2_data(dataset_name: str, path: str = "data_eval/lbv2_qr"):
-    # assert dataset_name in ["longbenchv2_cot_32k", "longbenchv2_cot_64k","longbenchv2_cot_128k", "longbenchv2_32k", "longbenchv2_64k", "longbenchv2_128k", "longbenchv2_128k_sp1", "longbenchv2_128k_sp2"]
-    if dataset_name == "longbenchv2_128k_sp1":
-        data_file = "data_128k_sp1.json"
-    elif dataset_name == "longbenchv2_128k_sp2":
-        data_file = "data_128k_sp2.json"
-    else:
-        data_file = f"data_{dataset_name.split('_')[-1]}.json"
+def load_longbenchv2_data(dataset_name: str, path: str = "data_eval/lbv2"):
+    if dataset_name not in _DATASETS_128K:
+        raise ValueError(f"Unknown LongBench v2 128K dataset: {dataset_name}")
+    data_file = "data_128k.json"
     with open(os.path.join(path, data_file), "r") as f:
         data = json.load(f)
 
@@ -217,22 +148,22 @@ def load_retrieved_longbenchv2_data(dataset_name: str, data_path: str, retrieval
     Load LongBenchV2 data with retrieved paragraphs.
 
     Args:
-        dataset_name: e.g., "longbenchv2_32k", "longbenchv2_cot_64k"
+        dataset_name: e.g., "longbenchv2_128k", "longbenchv2_cot_128k"
         data_path: path to chunked data files (e.g., "data_eval/lbv2")
         retrieval_path: path to retrieval results (e.g., "results_retriever/lbv2")
         retriever: retriever name (e.g., "stella")
         k: top-k documents to retrieve
     """
-    # Extract context length suffix (e.g., "32k", "64k", "128k")
-    context_len = dataset_name.split('_')[-1]
+    if dataset_name not in _DATASETS_128K:
+        raise ValueError(f"Unknown LongBench v2 128K dataset: {dataset_name}")
 
     # Load chunked data
-    data_file = f"data_{context_len}_chunk1024.json"
+    data_file = "data_128k_chunk1024.json"
     with open(os.path.join(data_path, data_file), "r") as f:
         data = json.load(f)
 
     # Load retrieval results
-    retrieval_file = f"data_{context_len}_chunk1024_flat-{retriever}.json"
+    retrieval_file = f"data_128k_chunk1024_flat-{retriever}.json"
     with open(os.path.join(retrieval_path, retrieval_file), "r") as f:
         retrieval = json.load(f)
 

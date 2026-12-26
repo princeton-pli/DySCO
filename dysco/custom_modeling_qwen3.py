@@ -1,5 +1,6 @@
 # Adapted from transformers v4.57.3
 from typing import Callable, Optional, Union
+from dataclasses import dataclass
 import math
 import torch
 from torch import nn
@@ -7,9 +8,11 @@ from torch import nn
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from dysco.custom_mixin import CustomGenerationMixin
+from dysco.flash_aggregation import selected_head_attention
+from dysco.flash_intervention import get_biased_flash_attention, prepare_intervention_bias
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
+from transformers.modeling_flash_attention_utils import FlashAttentionKwargs, _flash_attention_forward
 from transformers.modeling_layers import (
     GenericForQuestionAnswering,
     GenericForSequenceClassification,
@@ -24,6 +27,16 @@ from transformers.utils import TransformersKwargs, auto_docstring, can_return_tu
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import check_model_inputs
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+
+@dataclass
+class DySCOBaseModelOutputWithPast(BaseModelOutputWithPast):
+    dysco_prefix_hidden_states: Optional[torch.Tensor] = None
+
+
+@dataclass
+class DySCOCausalLMOutputWithPast(CausalLMOutputWithPast):
+    dysco_prefix_hidden_states: Optional[torch.Tensor] = None
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -185,6 +198,21 @@ class RescaleQwen3Attention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
+        qr_heads = kwargs.pop("qr_head_indices", None)
+        flash_bias = kwargs.pop("flash_intervention_bias", None)
+        recompute_qr = qr_heads is not None
+        fused_intervention = flash_bias is not None
+        if recompute_qr or fused_intervention:
+            if (self.training or input_shape[1] != 1 or self.sliding_window is not None
+                    or self.config._attn_implementation != "flash_attention_2"
+                    or kwargs.get("attention_logits_temperature") is not None):
+                raise ValueError("Qwen3 Flash DySCO requires single-token inference with full FlashAttention 2")
+            if recompute_qr and (fused_intervention or attention_logits_intervention_vector is not None
+                                 or not kwargs.get("output_attentions", False)):
+                raise ValueError("Flash aggregation requires unbiased attention outputs")
+            if fused_intervention and (skip_update_past_key_value or kwargs.get("output_attentions", False)):
+                raise ValueError("Flash intervention requires cache commit and no attention outputs")
+
         query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
         key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
@@ -195,7 +223,39 @@ class RescaleQwen3Attention(nn.Module):
         if past_key_values is not None:
             # sin and cos are specific to RoPE models; cache_position needed for the static cache
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            if recompute_qr and skip_update_past_key_value:
+                if not isinstance(past_key_values, DynamicCache):
+                    raise ValueError("Flash probes require DynamicCache")
+                if past_key_values.get_seq_length(self.layer_idx):
+                    cached = past_key_values.layers[self.layer_idx]
+                    key_states = torch.cat((cached.keys, key_states), dim=-2)
+                    value_states = torch.cat((cached.values, value_states), dim=-2)
+            else:
+                key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
+
+        if recompute_qr or fused_intervention:
+            query, key, value = (t.transpose(1, 2) for t in (query_states, key_states, value_states))
+            attn_weights = {} if recompute_qr else None
+            if recompute_qr and qr_heads:
+                heads = tuple(qr_heads)
+                if any(h < 0 or h >= self.config.num_attention_heads for h in heads):
+                    raise ValueError("QRHead index outside the model")
+                cache_key = (heads, query.device)
+                if getattr(self, "_qr_index_cache", (None,))[0] != cache_key:
+                    indices = torch.tensor(heads, device=query.device, dtype=torch.long)
+                    self._qr_index_cache = (cache_key, indices, indices // self.num_key_value_groups)
+                _, indices, kv_indices = self._qr_index_cache
+                probabilities = selected_head_attention(query, key, indices, kv_indices,
+                                                        attention_mask, scaling=self.scaling)
+                attn_weights = {h: probabilities[:, i] for i, h in enumerate(heads)}
+            if fused_intervention:
+                attn_output = get_biased_flash_attention()(query, key, value, flash_bias,
+                                                          softmax_scale=self.scaling, causal=True)
+            else:
+                attn_output = _flash_attention_forward(query, key, value, attention_mask,
+                                                       query_length=1, is_causal=True,
+                                                       softmax_scale=self.scaling, position_ids=None)
+            return self.o_proj(attn_output.reshape(*input_shape, -1).contiguous()), attn_weights
 
         attention_interface: Callable = eager_attention_forward
         # Fall back to eager attention when:
@@ -379,19 +439,76 @@ class RescaleQwen3Model(Qwen3PreTrainedModel):
         skip_update_past_key_value: bool = False,
         layer_early_stopping: Optional[int] = None,
         attention_logits_temperature: Optional[float] = None,
+        aggregation_heads: Optional[dict] = None,
+        intervention_backend: str = "flash",
+        intervention_start_layer: int = 0,
+        reuse_prefix_layers: int = 0,
+        resume_hidden_states: Optional[torch.Tensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
-        if inputs_embeds is None:
+        if type(intervention_start_layer) is not int or not 0 <= intervention_start_layer < len(self.layers):
+            raise ValueError("intervention_start_layer is outside the model")
+        if type(reuse_prefix_layers) is not int or not 0 <= reuse_prefix_layers < len(self.layers):
+            raise ValueError("reuse_prefix_layers is outside the model")
+        resume_layer = intervention_start_layer if resume_hidden_states is not None else 0
+        if resume_hidden_states is not None:
+            if (resume_layer == 0 or reuse_prefix_layers or skip_update_past_key_value
+                    or aggregation_heads is not None or attention_logits_intervention_vector is None
+                    or intervention_backend != "flash" or kwargs.get("output_attentions", False)
+                    or not use_cache or not isinstance(past_key_values, DynamicCache)):
+                raise ValueError("Resume requires a committed Flash intervention after prefix reuse")
+            expected_shape = (input_ids.shape[0], input_ids.shape[1], self.config.hidden_size) if input_ids is not None else inputs_embeds.shape
+            if resume_hidden_states.shape != expected_shape:
+                raise ValueError("Reusable prefix state has an incompatible shape")
+            inputs_embeds = resume_hidden_states
+        elif inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+
+        if reuse_prefix_layers:
+            if (not skip_update_past_key_value or aggregation_heads is None
+                    or attention_logits_intervention_vector is not None or not use_cache
+                    or not isinstance(past_key_values, DynamicCache)
+                    or not kwargs.get("output_attentions", False)
+                    or (layer_early_stopping is not None and reuse_prefix_layers > layer_early_stopping + 1)):
+                raise ValueError("Prefix reuse requires a speculative Flash aggregation pass covering the prefix")
+        if resume_layer:
+            # Early layers already committed this token in the probe. Later
+            # layers must still be at the old length, and will commit exactly once.
+            old_length = past_key_values.get_seq_length(resume_layer)
+            for index in range(len(self.layers)):
+                expected = old_length + (1 if index < resume_layer else 0)
+                if past_key_values.get_seq_length(index) != expected:
+                    raise ValueError("Cache lengths do not match a single committed prefix token")
+
+        if intervention_backend not in ("eager", "flash"):
+            raise ValueError("intervention_backend must be 'eager' or 'flash'")
+        fused_intervention = intervention_backend == "flash" and attention_logits_intervention_vector is not None
+        flash_bias = None
+        if aggregation_heads is not None or fused_intervention:
+            if (self.config._attn_implementation != "flash_attention_2" or self.has_sliding_layers
+                    or self.training or inputs_embeds.shape[1] != 1 or attention_logits_temperature is not None):
+                raise ValueError("Qwen3 Flash DySCO requires single-token inference with full FlashAttention 2")
+            if past_key_values is not None and not isinstance(past_key_values, DynamicCache):
+                raise ValueError("Qwen3 Flash DySCO requires DynamicCache")
+        if aggregation_heads is not None:
+            if any(layer < 0 or layer >= len(self.layers) for layer in aggregation_heads):
+                raise ValueError("QRHead layer index outside the model")
+        if fused_intervention:
+            if aggregation_heads is not None or skip_update_past_key_value or kwargs.get("output_attentions", False):
+                raise ValueError("Flash intervention requires cache commit without aggregation or attention outputs")
+            get_biased_flash_attention()
+            key_length = (past_key_values.get_seq_length(resume_layer) if past_key_values is not None else 0) + 1
+            flash_bias = prepare_intervention_bias(attention_logits_intervention_vector, attention_mask,
+                                                   inputs_embeds.shape[0], key_length, inputs_embeds.device)
 
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
         if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = past_key_values.get_seq_length(resume_layer) if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
@@ -424,7 +541,10 @@ class RescaleQwen3Model(Qwen3PreTrainedModel):
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         decoding_up_to = self.config.num_hidden_layers if layer_early_stopping is None else layer_early_stopping + 1
-        for decoder_layer in self.layers[: decoding_up_to]:
+        prefix_hidden_states = None
+        for decoder_layer in self.layers[resume_layer: decoding_up_to]:
+            layer_index = decoder_layer.self_attn.layer_idx
+            intervene_here = layer_index >= intervention_start_layer
             hidden_states = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
@@ -432,22 +552,33 @@ class RescaleQwen3Model(Qwen3PreTrainedModel):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 cache_position=cache_position,
-                attention_logits_intervention_vector=attention_logits_intervention_vector,
-                skip_update_past_key_value=skip_update_past_key_value,
+                attention_logits_intervention_vector=attention_logits_intervention_vector if intervene_here else None,
+                skip_update_past_key_value=skip_update_past_key_value and layer_index >= reuse_prefix_layers,
                 position_embeddings=position_embeddings,
                 attention_logits_temperature=attention_logits_temperature,
+                **({"qr_head_indices": aggregation_heads.get(decoder_layer.self_attn.layer_idx, [])}
+                   if aggregation_heads is not None else {}),
+                **({"flash_intervention_bias": flash_bias} if fused_intervention and intervene_here else {}),
                 **kwargs,
             )
+            if reuse_prefix_layers and layer_index + 1 == reuse_prefix_layers:
+                # Capture before final RMSNorm; this is precisely the input to
+                # the first layer that will be recomputed with intervention.
+                prefix_hidden_states = hidden_states
 
         hidden_states = self.norm(hidden_states)
-        return BaseModelOutputWithPast(
+        return DySCOBaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=past_key_values if use_cache else None,
+            dysco_prefix_hidden_states=prefix_hidden_states,
         )
 
 
 @auto_docstring
 class RescaleQwen3ForCausalLM(Qwen3PreTrainedModel, CustomGenerationMixin):
+    _supports_flash_aggregation = True
+    _supports_flash_intervention = True
+    _supports_late_intervention = True
     _tied_weights_keys = ["lm_head.weight"]
     _tp_plan = {"lm_head": "colwise_rep"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -536,12 +667,13 @@ class RescaleQwen3ForCausalLM(Qwen3PreTrainedModel, CustomGenerationMixin):
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
 
-        return CausalLMOutputWithPast(
+        return DySCOCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            dysco_prefix_hidden_states=outputs.dysco_prefix_hidden_states,
         )
 
 

@@ -202,8 +202,10 @@ cython_debug/
 .cursorindexingignore
 
 # Evaluation data (downloaded via prepare_data.sh)
-data_eval/
-data_eval_bak/
+/data_eval
 
 # Models (symlinked)
 models
+
+# Local benchmark results
+/results/

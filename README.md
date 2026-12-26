@@ -1,6 +1,6 @@
 # DySCO: Dynamic Attention-Scaling Decoding for Long-Context LMs
 
-[[DySCO Paper](https://arxiv.org/abs/2602.22175)]
+[DySCO Paper (ICLR 2027)](https://arxiv.org/abs/2602.22175)
 
 [![Hugging Face](https://img.shields.io/badge/HuggingFace-Dataset-yellow.svg?logo=huggingface)](https://huggingface.co/datasets/PrincetonPLI/DySCO)
 
@@ -13,113 +13,114 @@
 
 ## Installation
 
-Please install the following packages:
-
-* `torch` (tested with `2.6.0`)
-* `transformers` (tested with `4.57.3`)
-* `flash_attn` (tested with `2.8.3`)
-
-Some other dependencies: `numpy`, `datasets`, `tqdm`, `pyyaml`.
-
-## Setup
-
-**1. Download evaluation data**
+The tested stack uses Python 3.11, CUDA-enabled PyTorch 2.6.0, Transformers
+4.57.3, and FlashAttention 2.8.3. Install PyTorch and a matching CUDA toolkit
+with `nvcc`, then run these commands from the repository root.
 
 ```bash
-sh scripts/setup/prepare_data.sh
+python -m pip install "transformers==4.57.3" accelerate numpy pyyaml tqdm einops packaging ninja psutil setuptools wheel
+python -m pip install --no-build-isolation "flash-attn==2.8.3"
+python -m pip install --no-build-isolation ./biased-flash-attn
 ```
-This downloads the evaluation data to `data_eval/`.
 
-**2. Prepare models**
+DySCO uses FlashAttention 2 for prompt prefill and retrieval-head aggregation.
+During decoding, the bundled biased FlashAttention kernel applies the per-key
+logit adjustment. Use a dense Qwen3 or Llama model with
+`attn_implementation="flash_attention_2"`, FP16 or BF16, and batch size one.
+The CUDA extension targets NVIDIA GPUs with compute capability 8.0 or newer.
+On a cluster, build on a compute node with the CUDA toolkit loaded. For an
+offline build, set `TORCH_CUDA_ARCH_LIST` for the target GPU.
 
-Please create a `models/` directory with symlinks to your model checkpoints for easy experiments:
+## Quick check
+
+Place the Qwen3-8B checkpoint at `models/Qwen3-8B` and run the 100-example
+Path Walking check for vanilla and DySCO.
+
 ```bash
 mkdir -p models
 ln -s /path/to/Qwen3-8B models/Qwen3-8B
+sh scripts/setup/prepare_data.sh longproc
+bash scripts/experiments/run_longproc.sh
 ```
 
-For Qwen models, we create YaRN versions by symlinking the model weights and only modifying `config.json` to enable YaRN rope scaling. See [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) for YaRN instructions.
+On the default 100 Path Walking 16K examples, Qwen3-8B achieves around 20%
+exact-route accuracy with vanilla decoding and around 35% with full DySCO.
 
-**3. Quick check**
+For a shorter check, use `TEST_SIZE=10 bash scripts/experiments/run_longproc.sh`.
 
-Run a quick sanity check with 20 samples on `path_walking_16k` using Qwen3-8B:
+## Single-prompt usage
 
-```bash
-sh scripts/setup/quick_check.sh
-```
+`python dysco_inference_example.py` loads a Path Walking example with the
+Qwen3-8B config and runs Flash DySCO. For late intervention, set
+`intervention_start_layer=12` or `18` when constructing `RescaleConfig`.
+The equivalent CLI option is `--dysco_intervention_start_layer`. Full
+intervention is the default. The regular `run_eval.py` driver uses
+`--decoding_method flash` for vanilla generation and `--decoding_method dysco`
+for DySCO.
 
-This runs both vanilla (Flash Attention) and DySCO generation. Expected results:
-| Method | Accuracy |
-|--------|----------|
-| Vanilla | ~25% |
-| DySCO | ~30% |
-
-## Usage
-
-We provide an standalone example in `dysco_inference_example.py`:
+For a single prompt, load the checkpoint and tokenizer as in the example.
+Pass the model-specific config to `rescale_generate` to select the depth.
 
 ```python
-import json, yaml, torch
+import ast
+import torch
+import yaml
 from transformers import AutoTokenizer
-from dysco.custom_modeling_qwen3 import RescaleQwen3ForCausalLM
 from dysco.custom_mixin import RescaleConfig
+from dysco.custom_modeling_qwen3 import RescaleQwen3ForCausalLM
 
-# load model
-tokenizer = AutoTokenizer.from_pretrained("models/Qwen3-8B")
+checkpoint = "models/Qwen3-8B"
+tokenizer = AutoTokenizer.from_pretrained(checkpoint)
 model = RescaleQwen3ForCausalLM.from_pretrained(
-    "models/Qwen3-8B",
-    attn_implementation="flash_attention_2",
-    device_map="auto",
-    torch_dtype=torch.bfloat16,
-)
+    checkpoint, attn_implementation="flash_attention_2",
+    device_map="auto", torch_dtype=torch.bfloat16,
+).eval()
 
-# build RescaleConfig from yaml
 with open("dysco_cfgs/qwen3_8b.yaml") as f:
     cfg = yaml.safe_load(f)
-selected_heads = eval(cfg["selected_heads"])
-rescale_config = RescaleConfig(
-    selected_heads=selected_heads,
+config = RescaleConfig(
+    selected_heads=ast.literal_eval(cfg["selected_heads"]),
     top_k=cfg["top_k"], top_p=cfg["top_p"],
     strength=cfg["strength"], decay_factor=cfg["decay_factor"],
+    template_sequences=[torch.tensor(seq) for seq in cfg["template_sequences"]],
+    intervention_start_layer=12,
 )
-
-# tokenize
-input_ids = tokenizer.apply_chat_template(
+ids = tokenizer.apply_chat_template(
     [{"role": "user", "content": "Your prompt here"}],
     tokenize=True, add_generation_prompt=True,
     return_tensors="pt", enable_thinking=False,
 ).to(model.device)
-
-# generate with DySCO
-generated_ids, logging_info = model.rescale_generate(
-    input_ids,
-    rescale_config=rescale_config,
-    max_new_tokens=512,
-    temperature=0.0,
-    do_sample=False,
-    pad_token_id=tokenizer.pad_token_id,
+generated, _ = model.rescale_generate(
+    ids, rescale_config=config, max_new_tokens=128, do_sample=False,
+    pad_token_id=tokenizer.eos_token_id,
 )
-
-output = tokenizer.decode(generated_ids[0][input_ids.shape[1]:], skip_special_tokens=True)
+print(tokenizer.decode(generated[0, ids.shape[1]:], skip_special_tokens=True))
 ```
 
-Pre-built DySCO configs with detected QRHeads are provided in `dysco_cfgs/` for each supported model.
+## MRCR and LongBench v2 (128K)
 
-## TODO
-[ ] Experiment scripts.
+Place the checkpoints used below under `models/`.
+
+```bash
+sh scripts/setup/prepare_data.sh 128k
+
+bash scripts/experiments/run_mrcr_lbv.sh mrcr vanilla qwen3-8b
+bash scripts/experiments/run_mrcr_lbv.sh mrcr dysco qwen3-8b
+
+bash scripts/experiments/run_mrcr_lbv.sh longbenchv2 vanilla llama3.1-8b
+bash scripts/experiments/run_mrcr_lbv.sh longbenchv2 dysco llama3.1-8b
+```
 
 ## Citation
 
 Please cite our paper and the backbone QRHead if you find DySCO useful:
 
 ```bibtex
-@article{ye2026dysco,
-    title={DySCO: Dynamic Attention-Scaling Decoding for Long-Context LMs},
+@inproceedings{ye2027dysco,
+    title={{DySCO}: Dynamic Attention-Scaling Decoding for Long-Context {LMs}},
     author={Xi Ye and Wuwei Zhang and Fangcong Yin and Howard Yen and Danqi Chen},
-    year={2026},
-    eprint={2602.22175},
-    archivePrefix={arXiv},
-    primaryClass={cs.CL},
+    booktitle={International Conference on Learning Representations (ICLR)},
+    year={2027},
 }
 
 @inproceedings{zhang25qrhead,

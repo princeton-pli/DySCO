@@ -65,7 +65,7 @@ if is_accelerate_available():
 # RescaleConfig as a dataclass
 @dataclass
 class RescaleConfig:
-    selected_heads: str = None
+    selected_heads: Optional[list[tuple[int, int]]] = None
     top_k: int = None
     top_p: float = None
     selection_method: str = None
@@ -75,8 +75,13 @@ class RescaleConfig:
     intervention_warmup_steps: int = 0
     dynamic_rescale: bool = True
     template_sequences: list = None  # list of torch.LongTensor for template token sequences
+    intervention_start_layer: int = 0
 
     def __post_init__(self):
+        if type(self.intervention_start_layer) is not int or self.intervention_start_layer not in (0, 12, 18):
+            raise ValueError("intervention_start_layer must be 0 (full), 12, or 18")
+        if self.intervention_start_layer and not self.dynamic_rescale:
+            raise ValueError("Late intervention requires dynamic token selection")
         assert self.selected_heads is not None
         assert self.top_k is not None or self.top_p is not None
         if self.top_k is not None and self.top_p is not None:
@@ -202,22 +207,24 @@ def _aggregate_head_attention(attention_outputs, selected_heads):
     """Extract and average attention weights across selected (layer, head) pairs."""
     per_head = []
     for layer, head in selected_heads:
-        per_head.append(attention_outputs[layer][:, head,])
+        layer_attention = attention_outputs[layer]
+        # The Flash aggregation path returns only selected heads, keyed by
+        # original head index, instead of allocating a dense all-head tensor.
+        per_head.append(layer_attention[head] if isinstance(layer_attention, dict)
+                        else layer_attention[:, head,])
     return torch.stack(per_head, dim=0).mean(dim=0).squeeze(1)
 
 
 def obtain_template_sequence_mask(input_ids, template_sequences):
     """Build a boolean mask marking template token positions in input_ids."""
-    batch_size, max_length = input_ids.shape
     mask = torch.zeros_like(input_ids, dtype=torch.bool)
     for template in template_sequences:
-        template = template.to(input_ids.device)
-        template_len = len(template)
-        for i in range(max_length - template_len + 1):
-            matches = torch.all(input_ids[:, i:i+template_len] == template.unsqueeze(0), dim=1)
-            for b in range(batch_size):
-                if matches[b]:
-                    mask[b, i:i+template_len] = True
+        width = len(template)
+        if 0 < width <= input_ids.shape[1]:
+            windows = input_ids.unfold(1, width, 1)
+            matches = (windows == template.to(input_ids.device)).all(dim=-1)
+            for offset in range(width):
+                mask[:, offset:offset + matches.shape[1]] |= matches
     return mask
 
 
@@ -759,6 +766,30 @@ class CustomGenerationMixin(GenerationMixin):
         top_percentile = rescale_config.top_p
         selection_method = rescale_config.selection_method
         max_selected_layer = max(selected_heads, key=lambda x: x[0])[0]
+        start_layer = rescale_config.intervention_start_layer
+        reuse_prefix = start_layer > 0
+        if start_layer:
+            if not getattr(self, "_supports_late_intervention", False):
+                raise ValueError("This model does not support layer-restricted DySCO")
+            if start_layer >= self.config.num_hidden_layers:
+                raise ValueError("Intervention boundary must leave at least one intervention layer")
+        if reuse_prefix and start_layer > max_selected_layer + 1:
+            raise ValueError("The aggregation pass must cover the entire reusable prefix")
+
+        if not (getattr(self, "_supports_flash_aggregation", False)
+                and getattr(self, "_supports_flash_intervention", False)):
+            raise ValueError("Flash DySCO supports dense Qwen3 and Llama models")
+        if self.config._attn_implementation != "flash_attention_2":
+            raise ValueError("Load the model with attn_implementation='flash_attention_2'")
+        from .flash_intervention import get_biased_flash_attention
+        get_biased_flash_attention()
+
+        aggregation_heads = {}
+        for layer, head in selected_heads:
+            aggregation_heads.setdefault(layer, []).append(head)
+        aggregation_kwargs = {"aggregation_heads": aggregation_heads}
+        intervention_kwargs = {"intervention_backend": "flash", "intervention_start_layer": start_layer}
+        prefix_probe_kwargs = {"reuse_prefix_layers": start_layer} if reuse_prefix else {}
 
         # compute template_sequence_mask from rescale_config
         template_sequence_mask = None
@@ -767,7 +798,10 @@ class CustomGenerationMixin(GenerationMixin):
 
         # segment the inputs
         tf_ending_len = input_ids.shape[-1]
-        total_truncate_length = intervention_warmup_steps + context_warmup_steps
+        # Replay the final prompt token even when both warmups are zero.
+        total_truncate_length = max(1, intervention_warmup_steps + context_warmup_steps)
+        if total_truncate_length >= tf_ending_len:
+            raise ValueError("The prompt must be longer than the DySCO replay prefix")
         look_back_inputs = input_ids[:, -total_truncate_length:]
         input_ids = input_ids[:, :-total_truncate_length]
         look_back_start_len = tf_ending_len - total_truncate_length
@@ -819,6 +853,7 @@ class CustomGenerationMixin(GenerationMixin):
             elif cur_len < intervention_start_len:
                 outputs = model_forward(
                         **model_inputs,
+                        **aggregation_kwargs,
                         compute_logits=False,
                         output_attentions=True,
                         return_dict=True,
@@ -836,10 +871,13 @@ class CustomGenerationMixin(GenerationMixin):
                     per_token_importance["context_scores"] = past_token_importance.cpu()
                     importance_details.append(per_token_importance)
             else:
+                prefix_hidden_states = None
                 if dynamic_rescale:
                     # SPECULATIVE PASS; skip updating the past key value
                     outputs = model_forward(
                         **model_inputs,
+                        **aggregation_kwargs,
+                        **prefix_probe_kwargs,
                         attention_logits_intervention_vector=None,
                         compute_logits=False,
                         output_attentions=True,
@@ -848,6 +886,10 @@ class CustomGenerationMixin(GenerationMixin):
                         return_dict=True,
                     )
                     attention_peak = outputs.attentions
+                    if reuse_prefix:
+                        prefix_hidden_states = outputs.dysco_prefix_hidden_states
+                        if prefix_hidden_states is None:
+                            raise RuntimeError("Aggregation did not return the reusable prefix state")
                     cur_token_importance = _aggregate_head_attention(attention_peak, selected_heads)
                     
                     if return_importance_details:
@@ -858,8 +900,10 @@ class CustomGenerationMixin(GenerationMixin):
                     past_token_importance = _apply_importance_decay(cur_token_importance, past_token_importance, decay_factor)
 
                     generation_logging["num_generations"] += 1
-                    selected_mask = _select_important_tokens(past_token_importance, generation_logging, selection_method, top_tokens, top_percentile)
-                    attention_logits_intervention_vector = _build_intervention_vector(selected_mask, past_token_importance, strength, template_sequence_mask)
+                    selected_mask = _select_important_tokens(
+                        past_token_importance, generation_logging, selection_method, top_tokens, top_percentile)
+                    attention_logits_intervention_vector = _build_intervention_vector(
+                        selected_mask, past_token_importance, strength, template_sequence_mask)
                 # statically rescale
                 else:
                     # selected_mask,
@@ -867,15 +911,19 @@ class CustomGenerationMixin(GenerationMixin):
                         static_mask_initialized = True
                         
                         generation_logging["num_generations"] += 1
-                        selected_mask = _select_important_tokens(past_token_importance, generation_logging, selection_method, top_tokens, top_percentile)
+                        selected_mask = _select_important_tokens(
+                            past_token_importance, generation_logging, selection_method, top_tokens, top_percentile)
                     # extend selected mask to the length of the input ids
                     selected_mask = torch.cat([selected_mask, torch.zeros(batch_size, 1, dtype=torch.bool, device=input_ids.device)], dim=1)
-                    attention_logits_intervention_vector = _build_intervention_vector(selected_mask, input_ids, strength, template_sequence_mask, dtype=past_token_importance.dtype)
+                    attention_logits_intervention_vector = _build_intervention_vector(
+                        selected_mask, input_ids, strength, template_sequence_mask, dtype=past_token_importance.dtype)
 
                 # second pass, get logits;
                 # REAL PASS
                 outputs = model_forward(
                     **model_inputs,
+                    **intervention_kwargs,
+                    **({"resume_hidden_states": prefix_hidden_states} if reuse_prefix else {}),
                     attention_logits_intervention_vector=attention_logits_intervention_vector,
                     output_attentions=False,
                     return_dict=True,
@@ -1185,4 +1233,3 @@ class CustomGenerationMixin(GenerationMixin):
                 )
         else:
             return input_ids, None
-

@@ -1,4 +1,5 @@
 import argparse
+import ast
 import hashlib
 import os
 import numpy as np
@@ -60,6 +61,12 @@ def _parse_args():
     parser.add_argument("--max_model_len", type=int, default=16384)
     parser.add_argument("--think", action="store_true", default=False)
 
+    parser.add_argument("--qwen_yarn_128k", action="store_true",
+                        help="Use factor-4 YaRN with the original Qwen3 checkpoint")
+    parser.add_argument("--shard_layers", action="store_true",
+                        help="Split decoder layers evenly across visible GPUs for long-context evaluation")
+    parser.add_argument("--filter_tokenizer", default=_TOKENIZER_FOR_FILTERING)
+
     # control
     parser.add_argument("--strip_thinking", action="store_true", default=False)
     parser.add_argument("--output_dir", type=str, default="results")
@@ -82,6 +89,9 @@ def _parse_args():
     parser.add_argument("--dysco_rescale_template", action="store_true", default=False, help="rescale template")
     parser.add_argument("--dysco_static_rescaling", action="store_true", default=False, help="static rescaling")
 
+    parser.add_argument("--dysco_intervention_start_layer", type=int, choices=(0, 12, 18),
+                        help="First biased layer (zero-based). Late modes reuse the earlier layers.")
+
     # attnsharp
     parser.add_argument("--attention_logits_temperature", type=float, default=None)
 
@@ -97,8 +107,7 @@ def hash8(s):
 
 
 def get_output_path(args, rescale_config=None):
-    if not os.path.exists(args.output_dir):
-        os.makedirs(args.output_dir)
+    os.makedirs(args.output_dir, exist_ok=True)
 
     if args.decoding_method == "flash":
         output_filename = (
@@ -122,7 +131,7 @@ def get_output_path(args, rescale_config=None):
         output_filename = (
             f"{args.dataset}_modlen{args.max_model_len}_max{args.max_tokens}"
             f"t{args.temperature}p{args.top_p}"
-            f"_{dynamic_tag}rescalehead{head_hash}"
+            f"_flash_start{cfg.intervention_start_layer}_{dynamic_tag}rescalehead{head_hash}"
             f"k{cfg.top_k}p{cfg.top_p}s{cfg.strength}df{cfg.decay_factor}"
             f"_ctxwarm{cfg.context_warmup_steps}intwarm{cfg.intervention_warmup_steps}"
             f"scaletemp{args.dysco_rescale_template}"
@@ -132,11 +141,14 @@ def get_output_path(args, rescale_config=None):
     else:
         raise ValueError(f"Unknown decoding method: {args.decoding_method}")
 
+    if args.qwen_yarn_128k:
+        output_filename = "yarn4_" + output_filename
     return os.path.join(args.output_dir, output_filename)
 
 
 def detect_model_type(model_path):
-    config = AutoConfig.from_pretrained(model_path)
+    config = (model_path if hasattr(model_path, "model_type")
+              else AutoConfig.from_pretrained(model_path))
     model_type = config.model_type.lower()
     # Match against known types (order matters: qwen3_moe before qwen3)
     for key in ["llama", "qwen3_moe", "qwen3"]:
@@ -181,7 +193,9 @@ def build_rescale_config(args, tokenizer, model_type):
         cfg["dynamic_rescale"] = False
 
     # Parse selected_heads string -> list of tuples
-    selected_heads = eval(cfg["selected_heads"])
+    selected_heads = cfg["selected_heads"]
+    if isinstance(selected_heads, str):
+        selected_heads = ast.literal_eval(selected_heads)
 
     # Compute intervention_warmup_steps
     intervention_warmup = cfg.get("intervention_warmup", "auto")
@@ -228,6 +242,9 @@ def build_rescale_config(args, tokenizer, model_type):
         intervention_warmup_steps=intervention_warmup_steps,
         dynamic_rescale=cfg.get("dynamic_rescale", True),
         template_sequences=template_sequences,
+        intervention_start_layer=(args.dysco_intervention_start_layer
+                                  if args.dysco_intervention_start_layer is not None
+                                  else cfg.get("intervention_start_layer", 0)),
     )
 
     return rescale_config
@@ -235,7 +252,7 @@ def build_rescale_config(args, tokenizer, model_type):
 
 
 def filter_dataset_by_length(args, dataset):
-    tokenizer = AutoTokenizer.from_pretrained(_TOKENIZER_FOR_FILTERING)
+    tokenizer = AutoTokenizer.from_pretrained(args.filter_tokenizer)
     left_for_context = args.max_model_len - args.max_tokens - 16
     new_dataset = []
     for ex in dataset:
@@ -331,15 +348,15 @@ def run_flash_generation(args, model, tokenizer, dataset, model_type):
         if args.stop_on_newline:
             decoding_kwargs["eos_token_id"] = stop_token_ids
 
+        decoding_kwargs.update(attention_mask=torch.ones_like(input_ids), pad_token_id=tokenizer.pad_token_id)
         reset_all_seeds(args.generation_seed)
         time_taken = time.time()
-        content = model.generate(input_ids, **decoding_kwargs)
+        content = model.generate(input_ids, logits_to_keep=1, **decoding_kwargs)
         time_taken = time.time() - time_taken
         content = tokenizer.decode(content[0][input_ids.shape[1]:], skip_special_tokens=True)
         if i < 2:
             print("-" * 50)
-            print("<INPUT PROMPT>")
-            print(ex["input_prompt"])
+            print(f"Input length: {input_ids.shape[1]} tokens")
             print("<OUTPUT>")
             print(content)
         outputs.append({"prompt": ex["input_prompt"], "output": content, "success": True, "time_taken": time_taken})
@@ -372,6 +389,7 @@ def run_rescale_generation(args, model, tokenizer, dataset, model_type,
         if args.stop_on_newline:
             decoding_kwargs["eos_token_id"] = stop_token_ids
 
+        decoding_kwargs.update(attention_mask=torch.ones_like(input_ids), pad_token_id=tokenizer.pad_token_id)
         reset_all_seeds(args.generation_seed)
         time_taken = time.time()
         content, generation_logging = model.rescale_generate(input_ids, **decoding_kwargs)
@@ -379,8 +397,7 @@ def run_rescale_generation(args, model, tokenizer, dataset, model_type,
         content = tokenizer.decode(content[0][input_ids.shape[1]:], skip_special_tokens=True)
         if i < 2:
             print("-" * 50)
-            print("<INPUT PROMPT>")
-            print(ex["input_prompt"])
+            print(f"Input length: {input_ids.shape[1]} tokens")
             print("<OUTPUT>")
             print(content)
         outputs.append({
@@ -420,8 +437,7 @@ def run_attnsharp_generation(args, model, tokenizer, dataset, model_type):
         content = tokenizer.decode(content[0][input_ids.shape[1]:], skip_special_tokens=True)
         if i < 2:
             print("-" * 50)
-            print("<INPUT PROMPT>")
-            print(ex["input_prompt"])
+            print(f"Input length: {input_ids.shape[1]} tokens")
             print("<OUTPUT>")
             print(content)
         outputs.append({
@@ -435,13 +451,22 @@ def main():
     args = _parse_args()
 
     # Validate
-    if args.think and "qwen3" not in args.model.lower():
+    model_config = AutoConfig.from_pretrained(args.model)
+    model_type = detect_model_type(model_config)
+    if args.think and "qwen3" not in model_type:
         raise ValueError("Thinking mode is only supported for Qwen3 models.")
     if args.decoding_method == "attnsharp":
         assert args.attention_logits_temperature is not None and args.attention_logits_temperature > 0
 
     # Detect model type
-    model_type = detect_model_type(args.model)
+    if args.decoding_method == "dysco" and model_type not in ("llama", "qwen3"):
+        raise ValueError("Flash DySCO supports dense Qwen3 and Llama models")
+    if args.qwen_yarn_128k:
+        if model_type != "qwen3":
+            raise ValueError("--qwen_yarn_128k requires an original dense Qwen3 model")
+        model_config.rope_scaling = {"rope_type": "yarn", "factor": 4.0,
+                                     "original_max_position_embeddings": 32768}
+        model_config.max_position_embeddings = 131072
     print(f"Detected model type: {model_type}")
     BaseModelClass, RescaleModelClass = _MODEL_CLASSES[model_type]
 
@@ -467,7 +492,7 @@ def main():
 
     # Load and filter data
     dataset, eval_func = load_eval_data(args.dataset)
-    if not args.dataset.startswith("mrcr") and not args.dataset.startswith("graphwalks") and not args.dataset.startswith("clipper"):
+    if not args.dataset.startswith(("mrcr", "graphwalks", "clipper")):
         dataset = filter_dataset_by_length(args, dataset)
     print(f"Dataset size: {len(dataset)}")
     if args.test_size > 0:
@@ -477,15 +502,18 @@ def main():
         dataset = dataset[:args.test_size]
 
     # Load model
-    if args.decoding_method == "flash":
-        model = BaseModelClass.from_pretrained(
-            args.model, device_map="auto", attn_implementation="flash_attention_2",
-            torch_dtype=torch.bfloat16)
-    elif args.decoding_method in ["dysco", "attnsharp"]:
-        model = RescaleModelClass.from_pretrained(
-            args.model, attn_implementation="flash_attention_2", device_map="auto",
-            torch_dtype=torch.bfloat16)
-        print("Using model class:", RescaleModelClass.__name__)
+    device_map = "auto"
+    if args.shard_layers:
+        gpus = torch.cuda.device_count()
+        if not gpus:
+            raise ValueError("--shard_layers requires a visible CUDA GPU")
+        layers = model_config.num_hidden_layers
+        device_map = {"model.embed_tokens": 0, "model.rotary_emb": 0,
+                      "model.norm": gpus - 1, "lm_head": 0}
+        device_map.update({f"model.layers.{i}": i * gpus // layers for i in range(layers)})
+    model_class = BaseModelClass if args.decoding_method == "flash" else RescaleModelClass
+    model = model_class.from_pretrained(args.model, config=model_config, device_map=device_map,
+                                        attn_implementation="flash_attention_2", torch_dtype=torch.bfloat16).eval()
 
     # Run generation
     if args.decoding_method == "flash":
@@ -502,11 +530,12 @@ def main():
     saving_info = []
     for ex, output in zip(dataset, outputs):
         thinking_part = None
-        if args.strip_thinking:
-            if args.think and "</think>" in output["output"]:
-                thinking_part = output["output"].rsplit("</think>", 1)[0].replace("<think>", "")
-                output_part = output["output"].rsplit("</think>", 1)[1]
-                output["output"] = output_part
+        if args.strip_thinking and args.think:
+            reasoning, closed, answer = output["output"].rpartition("</think>")
+            if not closed:
+                reasoning, answer = answer, ""
+            thinking_part = reasoning.removeprefix("<think>")
+            output["output"] = answer.strip()
 
         ex_saving = {
             "data": ex,

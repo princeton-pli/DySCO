@@ -1,6 +1,5 @@
 from eval_datasets.longproc.longproc_data import load_longproc_data
 from eval_datasets.longbenchv2.longbenchv2_data import load_longbenchv2_data
-from eval_datasets.helmet.helmet_data import load_helmet_data
 from eval_datasets.mrcr.mrcr_data import load_mrcr_data
 from eval_datasets.clipper.clipper_data import load_clipper_data
 
@@ -40,7 +39,7 @@ def load_retrieved_eval_data(dataset_name: str, retriever: str, k: int):
     """
 
     if any([dataset_name.startswith(prefix) for prefix in _LONGBENCHV2_EVAL_DATASETS]):
-        return load_retrieved_longbenchv2_data(dataset_name, data_path="data_eval/lbv2_qr", retrieval_path="results_retriever/lbv2", retriever=retriever, k=k)
+        return load_retrieved_longbenchv2_data(dataset_name, data_path="data_eval/lbv2", retrieval_path="results_retriever/lbv2", retriever=retriever, k=k)
     elif any([dataset_name.startswith(prefix) for prefix in _CLIPPER_DATASETS]):
         return load_retrieved_clipper_data(dataset_name, data_path="data_eval/clipper", retrieval_path="results_retriever/clipper", retriever=retriever, k=k)
     else:
@@ -54,10 +53,11 @@ def load_eval_data(dataset_name: str):
     """
 
     if any([dataset_name.startswith(prefix) for prefix in _LONGPROC_EVAL_DATASETS]):
-        return load_longproc_data(dataset_name, path="data_eval/longproc",)
+        return load_longproc_data(dataset_name, path="data_eval/longproc")
     elif any([dataset_name.startswith(prefix) for prefix in _LONGBENCHV2_EVAL_DATASETS]):
-        return load_longbenchv2_data(dataset_name, path="data_eval/lbv2_qr")
+        return load_longbenchv2_data(dataset_name, path="data_eval/lbv2")
     elif any([dataset_name.startswith(prefix) for prefix in _HELMET_DATASETS]):
+        from eval_datasets.helmet.helmet_data import load_helmet_data
         return load_helmet_data(dataset_name, path="data_eval/helmet")
     elif any([dataset_name.startswith(prefix) for prefix in _MRCR_EVAL_DATASETS]):
         return load_mrcr_data(dataset_name, path="data_eval/mrcr")

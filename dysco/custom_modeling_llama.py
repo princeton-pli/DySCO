@@ -20,6 +20,7 @@
 
 # Adapted from transformers v4.57.1
 import math
+from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -40,6 +41,8 @@ from transformers.modeling_outputs import (
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from transformers.modeling_utils import PreTrainedModel
 from dysco.custom_mixin import CustomGenerationMixin
+from dysco.flash_aggregation import selected_head_attention
+from dysco.flash_intervention import get_biased_flash_attention, prepare_intervention_bias
 from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS
 from transformers.utils import (
     add_start_docstrings,
@@ -58,6 +61,16 @@ if is_flash_attn_2_available():
 logger = logging.get_logger(__name__)
 
 _CONFIG_FOR_DOC = "LlamaConfig"
+
+
+@dataclass
+class DySCOLlamaBaseModelOutputWithPast(BaseModelOutputWithPast):
+    dysco_prefix_hidden_states: Optional[torch.Tensor] = None
+
+
+@dataclass
+class DySCOLlamaCausalLMOutputWithPast(CausalLMOutputWithPast):
+    dysco_prefix_hidden_states: Optional[torch.Tensor] = None
 
 def _get_unpad_data(attention_mask):
     seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
@@ -498,6 +511,19 @@ class LlamaFlashAttention2(RescaleLlamaAttention):
         # flash_attn<2.1 generates top-left aligned causal mask, while what is needed here is bottom-right alignement, that was made default for flash_attn>=2.1. This attribute is used to handle this difference. Reference: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.1.0.
         # Beware that with flash_attn<2.1, using q_seqlen != k_seqlen (except for the case q_seqlen == 1) produces a wrong mask (top-left).
         self._flash_attn_uses_top_left_mask = not is_flash_attn_greater_or_equal_2_10()
+        self._qr_index_cache = None
+
+    def _qr_indices(self, heads, device):
+        """Cache tiny GQA index tensors to avoid host-to-device copies per step."""
+        cache_key = (tuple(heads), device)
+        if self._qr_index_cache is None or self._qr_index_cache[0] != cache_key:
+            if any(h < 0 or h >= self.num_heads for h in heads):
+                raise ValueError("QRHead index outside this layer's query-head range")
+            query_indices = torch.tensor(heads, device=device, dtype=torch.long)
+            kv_indices = torch.tensor([h // self.num_key_value_groups for h in heads],
+                                      device=device, dtype=torch.long)
+            self._qr_index_cache = (cache_key, query_indices, kv_indices)
+        return self._qr_index_cache[1:]
 
     def forward(
         self,
@@ -512,11 +538,26 @@ class LlamaFlashAttention2(RescaleLlamaAttention):
         attention_logits_intervention_vector: Optional[torch.Tensor] = None,
         skip_update_past_key_value: bool = False,
         attention_logits_temperature: Optional[float] = None,
+        qr_head_indices: Optional[List[int]] = None,
+        flash_intervention_bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         """Modified flash attention to support attention_logits_intervention_vector and skip_update_past_key_value"""
         """Dynamically switch between flash attention and eager attention based on the input length"""
 
-        if output_attentions or attention_logits_intervention_vector is not None or skip_update_past_key_value:
+        fused_intervention = flash_intervention_bias is not None
+        if fused_intervention and (
+            self.training or hidden_states.shape[1] != 1 or output_attentions
+            or skip_update_past_key_value or qr_head_indices is not None
+        ):
+            raise ValueError("Flash intervention requires a single-token inference pass with cache commit and no attention outputs")
+        recompute_qr = qr_head_indices is not None
+        if recompute_qr and (
+            self.training or hidden_states.shape[1] != 1 or not output_attentions
+            or attention_logits_intervention_vector is not None
+        ):
+            raise ValueError("Flash aggregation requires an unbiased, single-token inference pass with output_attentions=True")
+
+        if not recompute_qr and not fused_intervention and (output_attentions or attention_logits_intervention_vector is not None or skip_update_past_key_value):
             return super().forward(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
@@ -536,7 +577,7 @@ class LlamaFlashAttention2(RescaleLlamaAttention):
                 "make sure to use `sdpa` in the mean time, and open an issue at https://github.com/huggingface/transformers"
             )
 
-        output_attentions = False
+        output_attentions = recompute_qr
 
         bsz, q_len, _ = hidden_states.size()
 
@@ -570,9 +611,17 @@ class LlamaFlashAttention2(RescaleLlamaAttention):
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             
             # For other general usage, such as generation
-            key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
-
-            # key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            if skip_update_past_key_value:
+                # Probe the current token without changing cache tensors or
+                # metadata. The unchanged intervention pass commits it later.
+                if not isinstance(past_key_value, DynamicCache):
+                    raise ValueError("Flash aggregation probes require DynamicCache")
+                if past_key_value.get_seq_length(self.layer_idx):
+                    cached = past_key_value.layers[self.layer_idx]
+                    key_states = torch.cat((cached.keys, key_states), dim=-2)
+                    value_states = torch.cat((cached.values, value_states), dim=-2)
+            else:
+                key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
         # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
         # to be able to avoid many of these transpose/reshape/view.
@@ -612,18 +661,38 @@ class LlamaFlashAttention2(RescaleLlamaAttention):
             key_states = key_states / math.sqrt(attention_logits_temperature)
             query_states = query_states / math.sqrt(attention_logits_temperature)
 
-        attn_output = _flash_attention_forward(
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            q_len,
-            position_ids=position_ids,
-            dropout=dropout_rate,
-            sliding_window=getattr(self, "sliding_window", None),
-            use_top_left_mask=self._flash_attn_uses_top_left_mask,
-            is_causal=self.is_causal,
-        )
+        attn_weights = None
+        if recompute_qr:
+            attn_weights = {}
+            if qr_head_indices:
+                query_indices, kv_indices = self._qr_indices(qr_head_indices, query_states.device)
+                probabilities = selected_head_attention(
+                    query_states, key_states, query_indices, kv_indices, attention_mask,
+                )
+                attn_weights = {head: probabilities[:, index]
+                                for index, head in enumerate(qr_head_indices)}
+
+        if fused_intervention:
+            attn_output = get_biased_flash_attention()(
+                query_states, key_states, value_states, flash_intervention_bias,
+                causal=self.is_causal,
+            )
+        else:
+            attn_output = _flash_attention_forward(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                q_len,
+                # A single query cannot contain packed sequences. RoPE has already
+                # consumed position_ids; avoid HF's GPU reductions and host sync
+                # for packed-sequence detection in every aggregation layer.
+                position_ids=None if recompute_qr else position_ids,
+                dropout=dropout_rate,
+                sliding_window=getattr(self, "sliding_window", None),
+                use_top_left_mask=self._flash_attn_uses_top_left_mask,
+                is_causal=self.is_causal,
+            )
 
         attn_output = attn_output.reshape(bsz, q_len, -1).contiguous()
         attn_output = self.o_proj(attn_output)
@@ -996,13 +1065,42 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
         skip_update_past_key_value: bool = False,
         layer_early_stopping: Optional[int] = None,
         attention_logits_temperature: Optional[float] = None,
+        aggregation_heads: Optional[dict] = None,
+        intervention_backend: str = "flash",
+        intervention_start_layer: int = 0,
+        reuse_prefix_layers: int = 0,
+        resume_hidden_states: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, BaseModelOutputWithPast]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+        if intervention_backend not in ("eager", "flash"):
+            raise ValueError("intervention_backend must be 'eager' or 'flash'")
+        fused_intervention = intervention_backend == "flash" and attention_logits_intervention_vector is not None
+        if fused_intervention:
+            if self.config._attn_implementation != "flash_attention_2":
+                raise ValueError("Flash intervention requires attn_implementation='flash_attention_2'")
+            if self.training or output_attentions or skip_update_past_key_value or aggregation_heads is not None:
+                raise ValueError("Flash intervention requires inference with cache commit and no attention outputs or aggregation")
+            if self.config.pretraining_tp != 1 or attention_logits_temperature is not None:
+                raise ValueError("Flash intervention does not support pretraining_tp or logit temperature")
+            if past_key_values is not None and not isinstance(past_key_values, DynamicCache):
+                raise ValueError("Flash intervention requires DynamicCache")
+            get_biased_flash_attention()
+        if aggregation_heads is not None:
+            if self.config._attn_implementation != "flash_attention_2":
+                raise ValueError("Flash aggregation requires attn_implementation='flash_attention_2'")
+            if any(layer < 0 or layer >= len(self.layers) for layer in aggregation_heads):
+                raise ValueError("QRHead layer index outside the model")
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+
+        if type(intervention_start_layer) is not int or not 0 <= intervention_start_layer < len(self.layers):
+            raise ValueError("intervention_start_layer is outside the model")
+        if type(reuse_prefix_layers) is not int or not 0 <= reuse_prefix_layers < len(self.layers):
+            raise ValueError("reuse_prefix_layers is outside the model")
+        resume_layer = intervention_start_layer if resume_hidden_states is not None else 0
 
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError(
@@ -1015,8 +1113,41 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
             )
             use_cache = False
 
-        if inputs_embeds is None:
+        if resume_hidden_states is not None:
+            if (resume_layer == 0 or reuse_prefix_layers or skip_update_past_key_value
+                    or aggregation_heads is not None or attention_logits_intervention_vector is None
+                    or intervention_backend != "flash" or output_attentions
+                    or not use_cache or not isinstance(past_key_values, DynamicCache)):
+                raise ValueError("Resume requires a committed Flash intervention after prefix reuse")
+            expected_shape = (input_ids.shape[0], input_ids.shape[1], self.config.hidden_size) if input_ids is not None else inputs_embeds.shape
+            if resume_hidden_states.shape != expected_shape:
+                raise ValueError("Reusable prefix state has an incompatible shape")
+            inputs_embeds = resume_hidden_states
+        elif inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+
+        if reuse_prefix_layers:
+            if (self.training or inputs_embeds.shape[1] != 1 or not skip_update_past_key_value
+                    or aggregation_heads is None or attention_logits_intervention_vector is not None
+                    or not use_cache or not isinstance(past_key_values, DynamicCache) or not output_attentions
+                    or (layer_early_stopping is not None and reuse_prefix_layers > layer_early_stopping + 1)):
+                raise ValueError("Prefix reuse requires a speculative Flash aggregation pass covering the prefix")
+        if resume_layer:
+            old_length = past_key_values.get_seq_length(resume_layer)
+            for index in range(len(self.layers)):
+                expected = old_length + (1 if index < resume_layer else 0)
+                if past_key_values.get_seq_length(index) != expected:
+                    raise ValueError("Cache lengths do not match a single committed prefix token")
+
+        flash_intervention_bias = None
+        if fused_intervention:
+            if inputs_embeds.shape[1] != 1:
+                raise ValueError("Flash intervention requires single-token queries")
+            key_length = (past_key_values.get_seq_length(resume_layer) if past_key_values is not None else 0) + 1
+            flash_intervention_bias = prepare_intervention_bias(
+                attention_logits_intervention_vector, attention_mask,
+                inputs_embeds.shape[0], key_length, inputs_embeds.device,
+            )
 
         return_legacy_cache = False
         if (
@@ -1030,7 +1161,7 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
             )
 
         if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = past_key_values.get_seq_length(resume_layer) if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
@@ -1051,7 +1182,10 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
         next_decoder_cache = None
 
         decoding_up_to = len(self.layers) if layer_early_stopping is None else layer_early_stopping + 1
-        for i, decoder_layer in enumerate(self.layers[: decoding_up_to]):
+        prefix_hidden_states = None
+        for i in range(resume_layer, decoding_up_to):
+            decoder_layer = self.layers[i]
+            intervene_here = i >= intervention_start_layer
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
@@ -1077,12 +1211,17 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
                     use_cache=use_cache,
                     cache_position=cache_position,
                     position_embeddings=position_embeddings,
-                    attention_logits_intervention_vector=attention_logits_intervention_vector,
-                    skip_update_past_key_value=skip_update_past_key_value,
+                    attention_logits_intervention_vector=attention_logits_intervention_vector if intervene_here else None,
+                    skip_update_past_key_value=skip_update_past_key_value and i >= reuse_prefix_layers,
                     attention_logits_temperature=attention_logits_temperature,
+                    **({"flash_intervention_bias": flash_intervention_bias} if fused_intervention and intervene_here else {}),
+                    **({"qr_head_indices": aggregation_heads.get(i, [])}
+                       if aggregation_heads is not None else {}),
                 )
 
             hidden_states = layer_outputs[0]
+            if reuse_prefix_layers and i + 1 == reuse_prefix_layers:
+                prefix_hidden_states = hidden_states
 
             if use_cache:
                 next_decoder_cache = layer_outputs[2 if output_attentions else 1]
@@ -1102,11 +1241,12 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
 
         if not return_dict:
             return tuple(v for v in [hidden_states, next_cache, all_hidden_states, all_self_attns] if v is not None)
-        return BaseModelOutputWithPast(
+        return DySCOLlamaBaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=next_cache,
             hidden_states=all_hidden_states,
             attentions=all_self_attns,
+            dysco_prefix_hidden_states=prefix_hidden_states,
         )
 
     def _get_attn_weights(self, key_states, query_states):
@@ -1205,6 +1345,9 @@ class RescaleLlamaModel(LlamaPreTrainedModel):
 
 
 class RescaleLlamaForCausalLM(LlamaPreTrainedModel, CustomGenerationMixin):
+    _supports_flash_aggregation = True
+    _supports_flash_intervention = True
+    _supports_late_intervention = True
     _tied_weights_keys = ["lm_head.weight"]
 
     def __init__(self, config):
@@ -1262,6 +1405,11 @@ class RescaleLlamaForCausalLM(LlamaPreTrainedModel, CustomGenerationMixin):
         skip_update_past_key_value: bool = False,
         layer_early_stopping: Optional[int] = None,
         attention_logits_temperature: Optional[float] = None, # for baselines sharpening the attention
+        aggregation_heads: Optional[dict] = None,
+        intervention_backend: str = "flash",
+        intervention_start_layer: int = 0,
+        reuse_prefix_layers: int = 0,
+        resume_hidden_states: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         r"""
         Args:
@@ -1310,6 +1458,11 @@ class RescaleLlamaForCausalLM(LlamaPreTrainedModel, CustomGenerationMixin):
             skip_update_past_key_value=skip_update_past_key_value,
             layer_early_stopping=layer_early_stopping,
             attention_logits_temperature=attention_logits_temperature,
+            aggregation_heads=aggregation_heads,
+            intervention_backend=intervention_backend,
+            intervention_start_layer=intervention_start_layer,
+            reuse_prefix_layers=reuse_prefix_layers,
+            resume_hidden_states=resume_hidden_states,
         )
 
         hidden_states = outputs[0]
@@ -1344,12 +1497,13 @@ class RescaleLlamaForCausalLM(LlamaPreTrainedModel, CustomGenerationMixin):
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
 
-        return CausalLMOutputWithPast(
+        return DySCOLlamaCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            dysco_prefix_hidden_states=outputs.dysco_prefix_hidden_states,
         )
 
     def prepare_inputs_for_generation(
